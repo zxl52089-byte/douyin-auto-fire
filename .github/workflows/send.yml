@@ -7,18 +7,20 @@ on:
         description: Only verify login and configured friends without sending
         type: boolean
         default: true
-      test_target:
-        description: Optional exact configured friend name; required for manual real-send verification
-        type: string
-        required: false
+      scope:
+        description: Single test contact or a dry check of the approved roster
+        type: choice
+        options:
+          - single
+          - roster
+        default: single
+        required: true
       history_check:
         description: Verify persistent cloud duplicate history without opening Douyin
         type: boolean
         default: false
-  # Deliberately disabled until the cloud single-target send and duplicate protection
-  # have both been verified and the user explicitly authorizes automatic sends.
-  # schedule:
-  #   - cron: "0 14 * * *" # 22:00 Asia/Shanghai (UTC+8)
+  # Manual verification only. Keep the 22:00 Asia/Shanghai schedule disabled
+  # while the local task is active. A production cutover also needs a live scope.
 
 concurrency:
   group: douyin-daily-sender
@@ -31,13 +33,6 @@ jobs:
     permissions:
       contents: write
     env:
-      DOUYIN_COOKIE: ${{ secrets.DOUYIN_COOKIE }}
-      DOUYIN_CONFIG: ${{ secrets.DOUYIN_CONFIG }}
-      DINGTALK_WEBHOOK: ${{ secrets.DINGTALK_WEBHOOK }}
-      DINGTALK_SECRET: ${{ secrets.DINGTALK_SECRET }}
-      WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
-      WEBHOOK_HEADERS: ${{ secrets.WEBHOOK_HEADERS }}
-      WEBHOOK_TEMPLATE: ${{ secrets.WEBHOOK_TEMPLATE }}
       HEADLESS: "true"
       TRACE: "false"
     steps:
@@ -47,160 +42,91 @@ jobs:
           python-version: "3.11"
       - if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.history_check == true) }}
         run: pip install -r requirements.txt
-      - if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.history_check == true) }}
-        run: python -m playwright install --with-deps chromium
-      - name: Write protected configuration
-        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.history_check == true) }}
+      - name: Validate protected roster and restrict the run
+        if: ${{ !inputs.history_check }}
         shell: bash
-        run: printf '%s' "$DOUYIN_CONFIG" > config.json
-      - name: Validate protected cloud configuration
-        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.history_check == true) }}
-        shell: bash
+        env:
+          DOUYIN_CONFIG: ${{ secrets.DOUYIN_CONFIG }}
+          EXCLUDE: ${{ secrets.DOUYIN_EXCLUDE_TARGET }}
+          PROBE: ${{ secrets.DOUYIN_TEST_TARGET }}
+          SCOPE: ${{ inputs.scope }}
+          DRY: ${{ inputs.dry_run }}
         run: |
           python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
           from app.config import load_settings, load_task
 
-          task = load_task(load_settings())
-          if len(task.targets) != 24:
-              raise SystemExit(f"DOUYIN_CONFIG must contain exactly 24 targets; got {len(task.targets)}")
-          if task.prevent_duplicates is not True:
-              raise SystemExit("DOUYIN_CONFIG must set prevent_duplicates to true for cloud runs")
-          if not task.stickers:
-              raise SystemExit("DOUYIN_CONFIG must include the native sticker mapping")
-          def is_native_sticker(message):
-              if message.type == "douyin_sticker":
-                  return message.sticker in task.stickers
-              if message.type == "random":
-                  return bool(message.choices) and all(is_native_sticker(choice) for choice in message.choices)
-              return False
+          if Path("config/accounts.json").exists():
+              raise SystemExit("Only the validated single-account configuration is allowed")
+          scope, dry = os.environ["SCOPE"], os.environ["DRY"]
+          if scope not in ("single", "roster") or dry not in ("true", "false"):
+              raise SystemExit("Unknown execution mode")
+          if dry != "true" and scope != "single":
+              raise SystemExit("Manual live runs are restricted to the single test contact")
 
-          if not all(
-              is_native_sticker(message)
-              for target in task.targets
-              for message in target.messages
-          ):
-              raise SystemExit("Every cloud target must use only configured native sticker messages")
-          print(f"Cloud configuration validated: target_count={len(task.targets)}, native_sticker_only=true")
-          PY
-      - name: Write multi-account configuration
-        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.history_check == true) }}
-        shell: bash
-        env:
-          COOKIE_1: ${{ secrets.DOUYIN_COOKIE_ACCOUNT1 }}
-          CONFIG_1: ${{ secrets.DOUYIN_CONFIG_ACCOUNT1 }}
-          COOKIE_2: ${{ secrets.DOUYIN_COOKIE_ACCOUNT2 }}
-          CONFIG_2: ${{ secrets.DOUYIN_CONFIG_ACCOUNT2 }}
-          COOKIE_3: ${{ secrets.DOUYIN_COOKIE_ACCOUNT3 }}
-          CONFIG_3: ${{ secrets.DOUYIN_CONFIG_ACCOUNT3 }}
-          COOKIE_4: ${{ secrets.DOUYIN_COOKIE_ACCOUNT4 }}
-          CONFIG_4: ${{ secrets.DOUYIN_CONFIG_ACCOUNT4 }}
-          COOKIE_5: ${{ secrets.DOUYIN_COOKIE_ACCOUNT5 }}
-          CONFIG_5: ${{ secrets.DOUYIN_CONFIG_ACCOUNT5 }}
-          LEGACY_COOKIE: ${{ secrets.DOUYIN_COOKIE }}
-          LEGACY_CONFIG: ${{ secrets.DOUYIN_CONFIG }}
-        run: |
-          mkdir -p config/tasks
-          python - <<'PY'
-          import json
-          import os
-          from pathlib import Path
+          excluded, probe = os.environ["EXCLUDE"], os.environ["PROBE"]
+          if not excluded.strip() or excluded != excluded.strip() or not probe.strip() or excluded == probe:
+              raise SystemExit("Missing or conflicting protected contact settings")
+          raw = json.loads(os.environ["DOUYIN_CONFIG"])
+          keys = [key for key in ("friends", "targets") if key in raw]
+          if len(keys) != 1 or not isinstance(raw[keys[0]], list):
+              raise SystemExit("Expected one unambiguous contact list")
+          key = keys[0]
+          def name(item):
+              return item if key == "friends" else item["name"]
 
-          if not any(os.environ.get(f"COOKIE_{i}") for i in range(1, 6)):
-              print("No multi-account Secrets configured; using the single-account Secrets")
-              raise SystemExit(0)
+          names = [name(item) for item in raw[key]]
+          if any(not isinstance(n, str) or not n or n != n.strip() for n in names):
+              raise SystemExit("Invalid or ambiguous contact name")
+          if len(set(names)) != len(names):
+              raise SystemExit("Duplicate contact")
+          allowed = [item for item in raw[key] if name(item) != excluded]
+          if len(allowed) != 23 or probe not in {name(item) for item in allowed}:
+              raise SystemExit("Expected exactly 23 eligible contacts including the test contact")
 
-          accounts = []
-          for index in range(1, 6):
-              if index == 1 and not os.environ.get("COOKIE_1") and not os.environ.get("CONFIG_1"):
-                  cookie = os.environ.get("LEGACY_COOKIE")
-                  config = os.environ.get("LEGACY_CONFIG")
-              else:
-                  cookie = os.environ.get(f"COOKIE_{index}")
-                  config = os.environ.get(f"CONFIG_{index}")
-              if not cookie and not config:
-                  continue
-              if not cookie or not config:
-                  raise SystemExit(
-                      f"account{index} requires both DOUYIN_COOKIE_ACCOUNT{index} and "
-                      f"DOUYIN_CONFIG_ACCOUNT{index}"
-                  )
-              try:
-                  json.loads(cookie)
-              except json.JSONDecodeError as exc:
-                  raise SystemExit(f"DOUYIN_COOKIE_ACCOUNT{index} is not valid JSON: {exc}") from exc
-              try:
-                  json.loads(config)
-              except json.JSONDecodeError as exc:
-                  raise SystemExit(f"DOUYIN_CONFIG_ACCOUNT{index} is not valid JSON: {exc}") from exc
-              env_file = f".env.account{index}"
-              Path(env_file).write_text(
-                  f"DOUYIN_COOKIE={json.dumps(cookie)}\nTASK_CONFIG=config/tasks/account{index}.json\n",
-                  encoding="utf-8",
-              )
-              Path(f"config/tasks/account{index}.json").write_text(config, encoding="utf-8")
-              accounts.append({"id": f"account{index}", "enabled": True, "env_file": env_file})
-          Path("config/accounts.json").write_text(
-              json.dumps({"accounts": accounts}, ensure_ascii=False, indent=2),
-              encoding="utf-8",
-          )
-          PY
-      - name: Require an exact manual real-send target
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run == false }}
-        shell: bash
-        env:
-          TEST_TARGET: ${{ inputs.test_target }}
-        run: |
-          test -n "$TEST_TARGET" || { echo "Manual real send requires test_target"; exit 1; }
-      - name: Limit manual run to one configured test friend
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.test_target != '' }}
-        shell: bash
-        env:
-          TEST_TARGET: ${{ inputs.test_target }}
-        run: |
-          python - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-
-          target = os.environ.get("TEST_TARGET", "").strip()
-          if not target:
-              raise SystemExit("Manual real send requires the test_target input")
+          raw[key] = allowed
+          settings = load_settings()
           path = Path("config.json")
-          raw = json.loads(path.read_text(encoding="utf-8"))
-          if "targets" in raw:
-              selected = [item for item in raw["targets"] if item.get("name") == target]
-              raw["targets"] = selected
-          elif "friends" in raw:
-              selected = [name for name in raw["friends"] if name == target]
-              raw["friends"] = selected
-          else:
-              raise SystemExit("DOUYIN_CONFIG has neither targets nor friends")
-          if len(selected) != 1:
-              raise SystemExit("test_target must exactly match one configured friend")
-          path.write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
-          print("Manual run scope validated: target_count=1")
+          if settings.task_config_path != path:
+              raise SystemExit("Unexpected configuration path")
+          path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+          task = load_task(settings)
+          if task.timezone != "Asia/Shanghai" or not task.prevent_duplicates:
+              raise SystemExit("Require Beijing time and duplicate prevention")
+
+          def is_native_sticker(message):
+              if message.type == "random":
+                  return bool(message.choices) and all(is_native_sticker(c) for c in message.choices)
+              return (message.type == "douyin_sticker" and message.sticker == "续火花"
+                      and message.sticker in task.stickers)
+
+          if not all(len(t.messages) == 1 and is_native_sticker(t.messages[0]) for t in task.targets):
+              raise SystemExit("Expected one configured native streak sticker per contact")
+          if scope == "single":
+              raw[key] = [item for item in allowed if name(item) == probe]
+              path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+          final = load_task(settings)
+          expected = [probe] if scope == "single" else [name(item) for item in allowed]
+          if [t.name for t in final.targets] != expected or excluded in expected:
+              raise SystemExit("Final contact scope mismatch")
+          print(f"Validated: eligible=23 excluded_absent=true native_only=true "
+                f"dedupe=true scope={scope} targets={len(final.targets)} dry_run={dry}")
           PY
       - name: Restore cloud send history
-        if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.dry_run == false || inputs.history_check == true)) }}
+        id: restore
+        if: ${{ github.event_name == 'workflow_dispatch' && (inputs.dry_run == false || inputs.history_check == true) }}
         shell: bash
         env:
           HISTORY_BRANCH: douyin-send-history
         run: |
           mkdir -p artifacts
-          if git ls-remote --exit-code origin "refs/heads/${HISTORY_BRANCH}" >/dev/null 2>&1; then
-            git fetch --no-tags origin "${HISTORY_BRANCH}"
-            git show FETCH_HEAD:history.json > artifacts/history.json
-            echo "Cloud history restored"
-          else
-            printf '{}' > artifacts/history.json
-            echo "Cloud history initialized"
-          fi
-      - name: Prepare cloud send history
-        if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.dry_run == false || inputs.history_check == true)) }}
-        shell: bash
-        run: |
-          mkdir -p artifacts
-          test -f artifacts/history.json || printf '{}' > artifacts/history.json
+          git fetch --no-tags origin "refs/heads/${HISTORY_BRANCH}"
+          git show FETCH_HEAD:history.json > artifacts/history.json
+          python -c 'import json,sys; h=json.load(open("artifacts/history.json")); sys.exit(0 if isinstance(h, dict) and h else 1)'
+          echo "parent=$(git rev-parse FETCH_HEAD)" >> "$GITHUB_OUTPUT"
+          echo "Cloud history restored"
       - name: Verify persistent-history contract
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.history_check == true }}
         shell: bash
@@ -221,17 +147,24 @@ jobs:
               raise SystemExit("next-date key was unexpectedly blocked")
           print("Next-date history key remains available")
           PY
+      - name: Install Chromium
+        if: ${{ !inputs.history_check }}
+        run: python -m playwright install --with-deps chromium
       - name: Run
-        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.history_check == true) }}
+        if: ${{ !inputs.history_check }}
         shell: bash
+        env:
+          DOUYIN_COOKIE: ${{ secrets.DOUYIN_COOKIE }}
+          DRY: ${{ inputs.dry_run }}
+          SCOPE: ${{ inputs.scope }}
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.dry_run }}" == "true" ]]; then
-            python run.py --dry-run
-          else
-            python run.py
-          fi
+          case "$GITHUB_EVENT_NAME:$DRY:$SCOPE" in
+            workflow_dispatch:true:single|workflow_dispatch:true:roster) python run.py --dry-run ;;
+            workflow_dispatch:false:single) python run.py ;;
+            *) echo "Unsupported run mode"; exit 1 ;;
+          esac
       - name: Persist cloud send history
-        if: ${{ always() && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.dry_run == false || inputs.history_check == true))) }}
+        if: ${{ always() && steps.restore.outcome == 'success' }}
         shell: bash
         env:
           HISTORY_BRANCH: douyin-send-history
@@ -241,21 +174,42 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           blob=$(git hash-object -w artifacts/history.json)
           tree=$(printf '100644 blob %s\thistory.json\n' "$blob" | git mktree)
-          if git ls-remote --exit-code origin "refs/heads/${HISTORY_BRANCH}" >/dev/null 2>&1; then
-            git fetch --no-tags origin "${HISTORY_BRANCH}"
-            parent=$(git rev-parse FETCH_HEAD)
-            commit=$(printf 'Persist cloud duplicate history\n' | git commit-tree "$tree" -p "$parent")
-          else
-            commit=$(printf 'Initialize cloud duplicate history\n' | git commit-tree "$tree")
-          fi
+          parent="${{ steps.restore.outputs.parent }}"
+          commit=$(printf 'Persist cloud duplicate history\n' | git commit-tree "$tree" -p "$parent")
           git push origin "${commit}:refs/heads/${HISTORY_BRANCH}"
+      - name: Export safe failure counts
+        if: failure()
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          out = Path("safe")
+          out.mkdir(exist_ok=True)
+          source = Path("artifacts/metrics.json")
+          if source.is_file():
+              data = json.loads(source.read_text(encoding="utf-8"))
+              fields = ("total_targets", "successful_targets", "failed_targets",
+                        "successful_messages", "failed_messages", "skipped_messages")
+              counts = {k: data[k] for k in fields if type(data.get(k)) is int}
+              (out / "metrics.json").write_text(json.dumps(counts), encoding="utf-8")
+          source = Path("artifacts/result.json")
+          if source.is_file():
+              data = json.loads(source.read_text(encoding="utf-8"))
+              rows = data.get("results", [])
+              summary = {"dry_run": data.get("dry_run") is True, "targets": len(rows),
+                         "failed": sum(r.get("status") == "failed" for r in rows),
+                         "sent": sum(r["sent"] for r in rows if type(r.get("sent")) is int)}
+              (out / "result.json").write_text(json.dumps(summary), encoding="utf-8")
+          PY
       - name: Upload sanitized diagnostics
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: douyin-failure-${{ github.run_id }}
           path: |
-            artifacts/result.json
-            artifacts/metrics.json
+            safe/result.json
+            safe/metrics.json
           retention-days: 3
           if-no-files-found: ignore
